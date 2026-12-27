@@ -9,12 +9,14 @@ import csv
 import io
 import os
 import shutil
+import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 from anonymize import (
-    OFFICE_EXTS, TEXT_EXTS, Pseudonymizer, anonymize_file, detect_delimiter,
+    EMAIL_RE, IBAN_RE, OFFICE_EXTS, PHONE_FR_RE, PHONE_INTL_RE, TEXT_EXTS, Pseudonymizer, anonymize_file, detect_delimiter,
     normalize_header, read_text, scrub_text,
 )
 
@@ -23,6 +25,13 @@ PDF_EXT = ".pdf"
 SEP = ";"
 
 INSTALL = {
+    "pymupdf": (
+        "caviarder les noms dans les PDF en gardant le format PDF "
+        "(sinon les PDF sont convertis en .txt)",
+        "pip install pymupdf",
+        "pip install pymupdf",
+        "pip install pymupdf",
+    ),
     "pdftotext": (
         "extraire le texte des PDF pour l'anonymiser",
         "winget install oschwartz10612.Poppler  (ou, avec Scoop : scoop install poppler)",
@@ -154,14 +163,29 @@ def _under(path, base):
         return False
 
 
+def load_pymupdf():
+    try:
+        import pymupdf
+        return pymupdf
+    except ImportError:
+        pass
+    try:
+        import fitz
+        return fitz if hasattr(fitz, "open") else None
+    except ImportError:
+        return None
+
+
 def preflight(files, report, allow):
     exts = {f.suffix.lower() for f in files}
     tools = []
     if PDF_EXT in exts:
-        tools = ["pdftotext", "exiftool", "qpdf"]
+        tools = ["exiftool", "qpdf"] if load_pymupdf() else ["pymupdf", "pdftotext", "exiftool", "qpdf"]
     elif exts & IMAGE_EXTS:
         tools = ["exiftool"]
-    missing = [t for t in tools if not find_tool(t)]
+    missing = [t for t in tools if not (t == "pymupdf" or find_tool(t))]
+    if "pymupdf" in tools:
+        missing.insert(0, "pymupdf")
     handled = TEXT_EXTS | OFFICE_EXTS | IMAGE_EXTS | {PDF_EXT}
     unhandled = sorted(e or "(sans extension)" for e in exts - handled)
 
@@ -373,6 +397,7 @@ def process(root, args, report):
             p.add_name(s["prenom"], rep)
 
     all_nums = sorted(s["n"] for s in students.values())
+    scrub_name = build_name_scrubber(list(students.values()))
     results = {}  # chemin -> nom anonymisé relatif à DATA (str) ou None
     for path in order:
         info = plan[path]
@@ -390,13 +415,15 @@ def process(root, args, report):
                 report.add("WARN", "%s partagé sans groupe par plusieurs étudiants" % rel.as_posix())
         info["owners"] = owners
         ext = path.suffix.lower()
-        newname = prefix + path.name
+        stem = scrub_name(path.stem) or "fichier"
+        newname = prefix + stem + path.suffix
 
         p = Pseudonymizer(args.salt)
         names_for(p, all_nums)
         names_for(p, owners)  # les propriétaires l'emportent sur les homonymes
 
-        dst_dir = data / rel.parent
+        sub = [scrub_name(part) or "dossier" for part in rel.parent.parts[1:]]
+        dst_dir = data.joinpath(*(rel.parent.parts[:1] + tuple(sub)))
         dst = unique_path(dst_dir / newname)
         label = rel.as_posix()
         outcome = None
@@ -462,12 +489,101 @@ def process(root, args, report):
     return 0
 
 
+_PARTICLES = {"de", "du", "des", "la", "le", "les", "van", "von", "der", "den", "el", "al", "ben"}
+
+
+def _fold(text):
+    """Minuscules sans accents, même longueur que le texte d'origine."""
+    out = []
+    for c in text:
+        d = unicodedata.normalize("NFD", c)
+        out.append((d[0] if d else c).lower())
+    return "".join(out)
+
+
+def build_name_scrubber(students):
+    """Retourne une fonction qui retire noms et prénoms d'un nom de fichier/dossier."""
+    phrases, tokens = set(), set()
+    for s in students:
+        for value in (s["nom"], s["prenom"], "%s %s" % (s["prenom"], s["nom"]),
+                      "%s %s" % (s["nom"], s["prenom"])):
+            value = " ".join(value.split())
+            if len(value) >= 3:
+                phrases.add(_fold(value))
+        for part in re.split(r"[\s\-'’_.]+", "%s %s" % (s["nom"], s["prenom"])):
+            f = _fold(part)
+            if len(f) >= 3 and f not in _PARTICLES:
+                tokens.add(f)
+    words = sorted(phrases | tokens, key=len, reverse=True)
+    if not words:
+        return lambda text: text
+    rx = re.compile(
+        r"(?<![^\W_])(?:%s)(?![^\W_])" % "|".join(
+            r"\s+".join(re.escape(w) for w in x.split()) for x in words)
+    )
+
+    def scrub(text):
+        folded = _fold(text)
+        spans = [m.span() for m in rx.finditer(folded)]
+        for a, z in reversed(spans):
+            text = text[:a] + " " + text[z:]
+        text = re.sub(r"(?:[\s_\-–]*[-_–][\s_\-–]*)+", " - ", text)
+        text = re.sub(r"\s{2,}", " ", text).strip(" -_–.,")
+        return text
+
+    return scrub
+
+
 def classe_of(rel):
     """Classe = dossier source (premier niveau) du fichier anonymisé."""
     return rel.split("/", 1)[0] if "/" in rel else ""
 
 
+def redact_pdf(fitz, path, dst, p, label, report):
+    """Caviarde noms et données personnelles en conservant le format PDF."""
+    variants = sorted(p.names.items(), key=lambda kv: len(kv[0]), reverse=True)
+    doc = fitz.open(str(path))
+    try:
+        if not any(page.get_text().strip() for page in doc):
+            report.add("NON COPIÉ", "%s : aucun texte extrait (PDF scanné ?)" % label)
+            return None
+        for page in doc:
+            targets = [(name, rep) for name, rep in variants]
+            text = page.get_text()
+            for rx, rep in ((EMAIL_RE, None), (IBAN_RE, p.pseudo("IBAN", "")),
+                            (PHONE_FR_RE, p.pseudo("TEL", "")), (PHONE_INTL_RE, p.pseudo("TEL", ""))):
+                for m in rx.finditer(text):
+                    targets.append((m.group(0), rep or p.pseudo("EMAIL", m.group(0))))
+            claimed = []
+            for needle, rep in targets:
+                for rect in page.search_for(needle):
+                    if any(rect in big for big in claimed):
+                        continue
+                    claimed.append(rect)
+                    page.add_redact_annot(
+                        rect, text=rep, fill=(1, 1, 1),
+                        fontsize=max(6, min(11, rect.height * 0.8)),
+                    )
+            if claimed:
+                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+        doc.set_metadata({})
+        try:
+            doc.del_xml_metadata()
+        except Exception:
+            pass
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(str(dst), garbage=4, deflate=True)
+    finally:
+        doc.close()
+    clean_metadata(dst, True, report, label)
+    report.add("ATTENTION", "%s : PDF caviardé, vérifier le résultat (noms dans les images non détectés)" % label)
+    return dst
+
+
 def handle_pdf(path, dst, p, label, report):
+    fitz = load_pymupdf()
+    if fitz:
+        return redact_pdf(fitz, path, dst, p, label, report)
     if find_tool("pdftotext"):
         r = run(["pdftotext", "-enc", "UTF-8", "-layout", str(path), "-"])
         text = r.stdout.decode("utf-8", "replace") if r is not None and r.returncode == 0 else ""

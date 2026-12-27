@@ -95,6 +95,10 @@ class Pseudonymizer:
         self._names[nom.lower()] = remplacement
         self._regex = None
 
+    @property
+    def names(self):
+        return dict(self._names)
+
     def apply_names(self, text):
         if not self._names:
             return text
