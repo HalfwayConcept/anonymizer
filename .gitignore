@@ -3,3 +3,7 @@ __pycache__/
 examples/*/DATA/
 examples/*/correspondance.csv
 examples/*/rapport.txt
+
+# Dossiers d'évaluation (données d'étudiants, confidentielles)
+/eval-*/
+/Eval-*/
