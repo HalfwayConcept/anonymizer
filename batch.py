@@ -402,20 +402,29 @@ def process(root, args, report):
             if f not in files:
                 files.append(f)
         padded = list(row) + [""] * (len(header) - len(row))
-        corr_rows.append(padded + [str(n), "gr%d" % g if g else "", "|".join(files)])
+        classes = []
+        for f in files:
+            if classe_of(f) not in classes:
+                classes.append(classe_of(f))
+        corr_rows.append(padded + [str(n), "gr%d" % g if g else "", "|".join(files), "|".join(classes)])
         for f in files or [""]:
-            line = ("etu%d" % n, "gr%d" % g if g else "", f)
+            line = ("etu%d" % n, "gr%d" % g if g else "", f, classe_of(f))
             if line not in seen:
                 seen.add(line)
                 liste.append(line)
 
-    write_csv(data / "liste_anonyme.csv", ["index_etu", "index_groupe", "fichier_anonymise"], liste)
+    write_csv(data / "liste_anonyme.csv", ["index_etu", "index_groupe", "fichier_anonymise", "classe"], liste)
     write_csv(root / "correspondance.csv",
-              list(header) + ["index_etu", "index_groupe", "fichier_anonymise"], corr_rows)
+              list(header) + ["index_etu", "index_groupe", "fichier_anonymise", "classe"], corr_rows)
 
     write_report(root, report, len(students), len(order),
                  sum(1 for v in results.values() if v))
     return 0
+
+
+def classe_of(rel):
+    """Classe = dossier source (premier niveau) du fichier anonymisé."""
+    return rel.split("/", 1)[0] if "/" in rel else ""
 
 
 def handle_pdf(path, dst, p, label, report):

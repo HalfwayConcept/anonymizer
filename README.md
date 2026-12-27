@@ -82,8 +82,8 @@ python anonymize.py entree [-o sortie] [--columns a,b] [--salt x]
 | Fichier | Contenu | Partageable avec l'IA |
 |---|---|---|
 | `DATA/…` | travaux anonymisés | oui |
-| `DATA/liste_anonyme.csv` | `index_etu;index_groupe;fichier_anonymise` | oui |
-| `correspondance.csv` | CSV d'origine + `index_etu`, `index_groupe`, `fichier_anonymise` | **NON – confidentiel** |
+| `DATA/liste_anonyme.csv` | `index_etu;index_groupe;fichier_anonymise;classe` (classe = dossier source, ex. `5A`) | oui |
+| `correspondance.csv` | CSV d'origine + `index_etu`, `index_groupe`, `fichier_anonymise`, `classe` | **NON – confidentiel** |
 | `rapport.txt` | fichiers introuvables, non copiés, partiels, avertissements | **NON – confidentiel** |
 
 Séparateur `;`, encodage UTF-8.
