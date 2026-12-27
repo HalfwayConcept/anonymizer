@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Anonymisation par lot d'un dossier d'évaluation.
 
-Usage : python batch.py Eval-Nom [--csv liste.csv] [--data DATA] [--continue] [--salt x]
+Usage : python batch.py Eval-Nom [--csv liste.csv] [--data DATA] [--continue] [--purge] [--salt x]
 """
 
 import argparse
@@ -303,6 +303,7 @@ def main(argv=None):
     ap.add_argument("--csv")
     ap.add_argument("--data", default="DATA")
     ap.add_argument("--continue", dest="force", action="store_true")
+    ap.add_argument("--purge", action="store_true")
     ap.add_argument("--salt", default="")
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
@@ -382,6 +383,8 @@ def process(root, args, report):
         if any(data.iterdir()):
             if not (data / "liste_anonyme.csv").is_file():
                 raise BatchError("%s existe et n'est pas un dossier généré par ce script." % data)
+            if not args.purge:
+                raise BatchError("%s existe déjà : relancez avec --purge pour le vider et recommencer." % data)
             shutil.rmtree(str(data))
     data.mkdir(parents=True, exist_ok=True)
 

@@ -62,6 +62,7 @@ python batch.py Eval-Nom
 py batch.py Eval-Nom                  # Windows
 python batch.py Eval-Nom --csv liste.csv
 python batch.py Eval-Nom --continue   # poursuivre malgré outils manquants / types non gérés (sans question)
+python batch.py Eval-Nom --purge      # vide DATA (déjà généré) puis recommence ; sans --purge, un DATA existant bloque
 python batch.py Eval-Nom --data DATA --salt secret
 ```
 
