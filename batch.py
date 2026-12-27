@@ -534,6 +534,8 @@ def build_name_scrubber(students):
     def scrub(text):
         folded = _fold(text)
         spans = [m.span() for m in rx.finditer(folded)]
+        if not spans:
+            return text
         for a, z in reversed(spans):
             text = text[:a] + " " + text[z:]
         text = re.sub(r"(?:[\s_\-–]*[-_–][\s_\-–]*)+", " - ", text)
