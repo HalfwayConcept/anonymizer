@@ -161,7 +161,7 @@ def preflight(files, report, allow):
         tools = ["pdftotext", "exiftool", "qpdf"]
     elif exts & IMAGE_EXTS:
         tools = ["exiftool"]
-    missing = [t for t in tools if not shutil.which(t)]
+    missing = [t for t in tools if not find_tool(t)]
     handled = TEXT_EXTS | OFFICE_EXTS | IMAGE_EXTS | {PDF_EXT}
     unhandled = sorted(e or "(sans extension)" for e in exts - handled)
 
@@ -190,7 +190,47 @@ def preflight(files, report, allow):
     return False
 
 
+_TOOL_CACHE = {}
+
+
+def find_tool(name):
+    """Chemin d'un outil : PATH, puis dossiers d'installation usuels sous Windows."""
+    if name in _TOOL_CACHE:
+        return _TOOL_CACHE[name]
+    found = shutil.which(name)
+    if not found and os.name == "nt":
+        env = os.environ
+        bases = [
+            Path(env.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages",
+            Path(env.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links",
+            Path(env.get("USERPROFILE", "")) / "scoop" / "shims",
+            Path(env.get("USERPROFILE", "")) / "scoop" / "apps",
+            Path(env.get("ProgramData", "")) / "chocolatey" / "bin",
+        ]
+        shallow = [Path(env.get("ProgramFiles", "")), Path(env.get("ProgramFiles(x86)", ""))]
+        for base in shallow:
+            if base.is_dir():
+                for pat in ("*/bin/%s.exe", "*/%s.exe", "*/*/bin/%s.exe"):
+                    hit = next(base.glob(pat % name), None)
+                    if hit:
+                        _TOOL_CACHE[name] = str(hit)
+                        return _TOOL_CACHE[name]
+        for base in bases:
+            if not base.is_dir():
+                continue
+            try:
+                hit = next(base.rglob(name + ".exe"), None)
+            except OSError:
+                hit = None
+            if hit:
+                found = str(hit)
+                break
+    _TOOL_CACHE[name] = found
+    return found
+
+
 def run(cmd):
+    cmd = [find_tool(cmd[0]) or cmd[0]] + cmd[1:]
     try:
         return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError:
@@ -199,14 +239,14 @@ def run(cmd):
 
 def clean_metadata(dst, is_pdf, report, label):
     partial = []
-    if shutil.which("exiftool"):
+    if find_tool("exiftool"):
         r = run(["exiftool", "-all=", "-overwrite_original", str(dst)])
         if r is None or r.returncode != 0:
             partial.append("exiftool a échoué")
     else:
         partial.append("exiftool absent")
     if is_pdf:
-        if shutil.which("qpdf"):
+        if find_tool("qpdf"):
             tmp = str(dst) + ".tmp"
             r = run(["qpdf", "--linearize", "--object-streams=disable", str(dst), tmp])
             if r is not None and r.returncode in (0, 3) and os.path.exists(tmp):
@@ -428,7 +468,7 @@ def classe_of(rel):
 
 
 def handle_pdf(path, dst, p, label, report):
-    if shutil.which("pdftotext"):
+    if find_tool("pdftotext"):
         r = run(["pdftotext", "-enc", "UTF-8", "-layout", str(path), "-"])
         text = r.stdout.decode("utf-8", "replace") if r is not None and r.returncode == 0 else ""
         if not text.strip():
