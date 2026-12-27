@@ -2,6 +2,7 @@
 """Anonymisation par lot d'un dossier d'évaluation.
 
 Usage : python batch.py Eval-Nom [--csv liste.csv] [--data DATA] [--continue] [--purge] [--salt x]
+                        [--include-unverified] [--copy-unsupported]
 """
 
 import argparse
@@ -12,12 +13,13 @@ import shutil
 import re
 import subprocess
 import sys
-import unicodedata
+import tempfile
 from pathlib import Path
 
 from anonymize import (
-    EMAIL_RE, IBAN_RE, OFFICE_EXTS, PHONE_FR_RE, PHONE_INTL_RE, TEXT_EXTS, Pseudonymizer, anonymize_file, detect_delimiter,
-    normalize_header, read_text, scrub_text,
+    OFFICE_EXTS, TEXT_EXTS, LeakDetector, Pseudonymizer, _splice, anonymize_file,
+    detect_delimiter, extract_office_text, find_spans, leak_label, normalize_header,
+    read_text, scrub_text,
 )
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".bmp", ".webp", ".heic"}
@@ -43,6 +45,12 @@ INSTALL = {
         "winget install OliverBetz.ExifTool",
         "sudo apt install libimage-exiftool-perl",
         "brew install exiftool",
+    ),
+    "tesseract": (
+        "lire le texte des images et PDF scannés (OCR local) pour les vérifier et masquer les noms",
+        "winget install UB-Mannheim.TesseractOCR  (ajouter aussi le pack de langue français)",
+        "sudo apt install tesseract-ocr tesseract-ocr-fra",
+        "brew install tesseract tesseract-lang",
     ),
     "qpdf": (
         "réécrire les PDF pour effacer les anciennes métadonnées",
@@ -150,8 +158,8 @@ def find_file(ref, root, sources, report):
                 if f.is_file() and f.name.lower() == lowered and _visible(f, root)
             )
     if len(matches) > 1:
-        report.add("WARN", "Fichier ambigu '%s' : %d correspondances, retenu %s"
-                   % (ref, len(matches), matches[0].relative_to(root).as_posix()))
+        report.add("WARN", "Fichier ambigu : %d correspondances pour une référence, la première est retenue"
+                   % len(matches))
     return matches[0] if matches else None
 
 
@@ -176,20 +184,30 @@ def load_pymupdf():
         return None
 
 
-def preflight(files, report, allow):
+def preflight(files, report, allow, copy_unsupported=False):
     exts = {f.suffix.lower() for f in files}
     tools = []
     if PDF_EXT in exts:
-        tools = ["exiftool", "qpdf"] if load_pymupdf() else ["pymupdf", "pdftotext", "exiftool", "qpdf"]
-    elif exts & IMAGE_EXTS:
-        tools = ["exiftool"]
+        tools = ["exiftool", "qpdf", "tesseract"] if load_pymupdf() else ["pymupdf", "pdftotext", "exiftool", "qpdf", "tesseract"]
+    if exts & IMAGE_EXTS:
+        tools += [t for t in ("exiftool", "tesseract") if t not in tools]
     missing = [t for t in tools if not (t == "pymupdf" or find_tool(t))]
     if "pymupdf" in tools:
         missing.insert(0, "pymupdf")
     handled = TEXT_EXTS | OFFICE_EXTS | IMAGE_EXTS | {PDF_EXT}
     unhandled = sorted(e or "(sans extension)" for e in exts - handled)
 
-    if not missing and not unhandled:
+    if unhandled:
+        if copy_unsupported:
+            print("Types non gérés copiés TELS QUELS (--copy-unsupported, contenu NON anonymisé) : %s"
+                  % ", ".join(unhandled))
+            report.add("ATTENTION", "Types non gérés copiés tels quels sur demande : %s" % ", ".join(unhandled))
+        else:
+            print("Types non gérés, IGNORÉS (non copiés dans DATA) : %s" % ", ".join(unhandled))
+            print("  Conseil : convertir les .doc/.rtf avant, par ex. "
+                  "soffice --headless --convert-to pdf fichier.doc")
+            report.add("WARN", "Types non gérés ignorés : %s" % ", ".join(unhandled))
+    if not missing:
         return True
     print("=== Vérifications préalables ===")
     for tool in missing:
@@ -199,13 +217,9 @@ def preflight(files, report, allow):
         print("  Linux   : %s" % lin)
         print("  macOS   : %s" % mac)
         report.add("PARTIEL", "Outil manquant : %s (%s)" % (tool, why))
-    if missing:
-        print("Après installation, ouvrez un nouveau terminal.")
-    if unhandled:
-        print("Types non gérés (copiés tels quels) : %s" % ", ".join(unhandled))
-        print("  Conseil : convertir les .doc/.rtf avant, par ex. "
-              "soffice --headless --convert-to pdf fichier.doc")
-        report.add("WARN", "Types non gérés : %s" % ", ".join(unhandled))
+    print("Les fichiers qui ne peuvent pas être vérifiés sans ces outils seront EXCLUS de DATA "
+          "(sauf avec --include-unverified).")
+    print("Après installation, ouvrez un nouveau terminal.")
     if allow:
         return True
     if sys.stdin is not None and sys.stdin.isatty():
@@ -261,7 +275,12 @@ def run(cmd):
         return None
 
 
-def clean_metadata(dst, is_pdf, report, label):
+def clean_metadata(dst, is_pdf, issues, verified=False):
+    """Nettoie les métadonnées avec exiftool (+ qpdf pour les PDF).
+
+    Un échec est consigné : NON VÉRIFIÉ (fichier exclu par défaut), ou PARTIEL si un autre
+    contrôle a déjà prouvé que les métadonnées sont vides (verified=True).
+    """
     partial = []
     if find_tool("exiftool"):
         r = run(["exiftool", "-all=", "-overwrite_original", str(dst)])
@@ -282,8 +301,14 @@ def clean_metadata(dst, is_pdf, report, label):
         else:
             partial.append("qpdf absent")
     if partial:
-        report.add("PARTIEL", "%s : métadonnées non entièrement nettoyées (%s)"
-                   % (label, ", ".join(partial)))
+        add_issue(issues, "PARTIEL" if verified else "NON VÉRIFIÉ",
+                  "métadonnées non entièrement nettoyées (%s)" % ", ".join(partial))
+    return not partial
+
+
+def add_issue(issues, level, msg):
+    if (level, msg) not in issues:
+        issues.append((level, msg))
 
 
 def unique_path(path):
@@ -305,6 +330,10 @@ def main(argv=None):
     ap.add_argument("--continue", dest="force", action="store_true")
     ap.add_argument("--purge", action="store_true")
     ap.add_argument("--salt", default="")
+    ap.add_argument("--include-unverified", dest="include_unverified", action="store_true",
+                    help="garde dans DATA les fichiers impossibles à vérifier (RISQUE : peuvent contenir des noms)")
+    ap.add_argument("--copy-unsupported", dest="copy_unsupported", action="store_true",
+                    help="copie tels quels les types non gérés (RISQUE : contenu NON anonymisé)")
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
@@ -370,7 +399,7 @@ def process(root, args, report):
         for ref in refs:
             path = find_file(ref, root, srcs, report)
             if path is None:
-                report.add("INTROUVABLE", "%s (étudiant etu%d)" % (ref, n))
+                report.add("INTROUVABLE", "fichier référencé par etu%d introuvable" % n)
                 continue
             ref_path[(idx, ref)] = path
             info = plan.get(path)
@@ -382,7 +411,7 @@ def process(root, args, report):
             if g and g not in info["grps"]:
                 info["grps"].append(g)
 
-    if not preflight(order, report, args.force):
+    if not preflight(order, report, args.force, args.copy_unsupported):
         return 1
 
     if data.exists():
@@ -395,25 +424,29 @@ def process(root, args, report):
     data.mkdir(parents=True, exist_ok=True)
 
     # Noms et destinations
-    def names_for(p, nums):
-        by_n = {s["n"]: s for s in students.values()}
-        for n in nums:
-            s = by_n[n]
-            rep = "etu%d" % n
-            p.add_name("%s %s" % (s["prenom"], s["nom"]), rep)
-            p.add_name("%s %s" % (s["nom"], s["prenom"]), rep)
-            p.add_name(s["nom"], rep)
-            p.add_name(s["prenom"], rep)
-
-    all_nums = sorted(s["n"] for s in students.values())
+    by_n = {s["n"]: s for s in students.values()}
+    all_nums = sorted(by_n)
     scrub_name = build_name_scrubber(list(students.values()))
+    detector = LeakDetector(
+        [("etu%d" % s["n"], s["prenom"], s["nom"]) for s in students.values()]
+    )
+
+    def make_pseudonymizer(owners):
+        p = Pseudonymizer(args.salt)
+        for n in all_nums:
+            p.add_identity(by_n[n]["prenom"], by_n[n]["nom"], "etu%d" % n)
+        for n in owners:  # les propriétaires l'emportent sur les homonymes
+            p.add_identity(by_n[n]["prenom"], by_n[n]["nom"], "etu%d" % n, owner=True)
+        return p
+
     results = {}  # chemin -> nom anonymisé relatif à DATA (str) ou None
     for path in order:
         info = plan[path]
         rel = path.relative_to(root)
+        issues = []
         grp = info["grps"][0] if info["grps"] else None
         if len(info["grps"]) > 1:
-            report.add("WARN", "%s référencé dans plusieurs groupes, retenu gr%d" % (rel.as_posix(), grp))
+            add_issue(issues, "WARN", "référencé dans plusieurs groupes, retenu gr%d" % grp)
         if grp:
             owners = sorted(members[grp])
             prefix = "gr%d-etu%s-" % (grp, "_".join(str(n) for n in owners))
@@ -421,42 +454,59 @@ def process(root, args, report):
             owners = sorted(info["etus"])
             prefix = "etu%s-" % "_".join(str(n) for n in owners)
             if len(owners) > 1:
-                report.add("WARN", "%s partagé sans groupe par plusieurs étudiants" % rel.as_posix())
+                add_issue(issues, "WARN", "partagé sans groupe par plusieurs étudiants")
         info["owners"] = owners
         ext = path.suffix.lower()
         stem = scrub_name(path.stem) or "fichier"
         newname = prefix + stem + path.suffix
 
-        p = Pseudonymizer(args.salt)
-        names_for(p, all_nums)
-        names_for(p, owners)  # les propriétaires l'emportent sur les homonymes
-
+        p = make_pseudonymizer(owners)
         sub = [scrub_name(part) or "dossier" for part in rel.parent.parts[1:]]
         dst_dir = data.joinpath(*(rel.parent.parts[:1] + tuple(sub)))
         dst = unique_path(dst_dir / newname)
-        label = rel.as_posix()
-        outcome = None
+        outcome, forced = None, False
         try:
             if ext == PDF_EXT:
-                outcome = handle_pdf(path, dst, p, label, report)
+                outcome = handle_pdf(path, dst, p, issues)
             elif ext in IMAGE_EXTS:
+                outcome = handle_image(path, dst, p, issues)
+            elif ext in OFFICE_EXTS or ext in TEXT_EXTS:
+                anonymize_file(path, dst, p)
+                outcome = dst
+            elif args.copy_unsupported:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(str(path), str(dst))
-                clean_metadata(dst, False, report, label)
-                outcome = dst
-                report.add("ATTENTION", "%s : image copiée, texte/visages non anonymisés" % label)
-            elif anonymize_file(path, dst, p):
-                outcome = dst
+                outcome, forced = dst, True
+                add_issue(issues, "ATTENTION", "type non géré copié tel quel sur demande : "
+                          "contenu NON anonymisé et NON vérifié")
             else:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(str(path), str(dst))
-                outcome = dst
-                report.add("WARN", "%s : type non géré, copié tel quel" % label)
+                add_issue(issues, "NON COPIÉ", "type non géré, ignoré")
         except Exception as e:  # un fichier défectueux ne doit pas tout arrêter
-            report.add("ERREUR", "%s : %s" % (label, e))
+            add_issue(issues, "ERREUR", "traitement impossible (%s)" % e.__class__.__name__)
             if dst.exists():
                 dst.unlink()
+            outcome = None
+
+        label = (outcome or dst).relative_to(data).as_posix()
+        if outcome is not None and not forced:
+            verify_output(outcome, data, detector, issues)
+        leak = any(lv == "FUITE" for lv, _ in issues)
+        unverified = any(lv == "NON VÉRIFIÉ" for lv, _ in issues)
+        if outcome is not None and (leak or (unverified and not args.include_unverified)):
+            if outcome.exists():
+                outcome.unlink()
+            outcome = None
+            add_issue(issues, "NON COPIÉ", "exclu de DATA (%s)"
+                      % ("informations personnelles détectées" if leak else "contenu impossible à vérifier"))
+        for level, msg in issues:
+            if level == "NON VÉRIFIÉ" and outcome is not None:
+                level = "INCLUS NON VÉRIFIÉ"
+            report.add(level, "%s : %s" % (label, msg))
         results[path] = outcome.relative_to(data).as_posix() if outcome else None
+
+    for d in sorted((x for x in data.rglob("*") if x.is_dir()), key=lambda x: -len(x.parts)):
+        if not any(d.iterdir()):
+            d.rmdir()
 
     # Listes
     by_grp = {}
@@ -498,46 +548,21 @@ def process(root, args, report):
     return 0
 
 
-_PARTICLES = {"de", "du", "des", "la", "le", "les", "van", "von", "der", "den", "el", "al", "ben"}
-
-
-def _fold(text):
-    """Minuscules sans accents, même longueur que le texte d'origine."""
-    out = []
-    for c in text:
-        d = unicodedata.normalize("NFD", c)
-        out.append((d[0] if d else c).lower())
-    return "".join(out)
-
-
 def build_name_scrubber(students):
-    """Retourne une fonction qui retire noms et prénoms d'un nom de fichier/dossier."""
-    phrases, tokens = set(), set()
+    """Retourne une fonction qui retire noms et prénoms d'un nom de fichier/dossier.
+
+    Identités complètes toujours retirées ; un mot isolé n'est retiré que s'il n'est pas
+    ambigu (mot courant) ; le contrôle final signale ceux qui restent.
+    """
+    p = Pseudonymizer()
     for s in students:
-        for value in (s["nom"], s["prenom"], "%s %s" % (s["prenom"], s["nom"]),
-                      "%s %s" % (s["nom"], s["prenom"])):
-            value = " ".join(value.split())
-            if len(value) >= 3:
-                phrases.add(_fold(value))
-        for part in re.split(r"[\s\-'’_.]+", "%s %s" % (s["nom"], s["prenom"])):
-            f = _fold(part)
-            if len(f) >= 3 and f not in _PARTICLES:
-                tokens.add(f)
-    words = sorted(phrases | tokens, key=len, reverse=True)
-    if not words:
-        return lambda text: text
-    rx = re.compile(
-        r"(?<![^\W_])(?:%s)(?![^\W_])" % "|".join(
-            r"\s+".join(re.escape(w) for w in x.split()) for x in words)
-    )
+        p.add_identity(s["prenom"], s["nom"], "")
 
     def scrub(text):
-        folded = _fold(text)
-        spans = [m.span() for m in rx.finditer(folded)]
+        spans = [(a, b, " ") for a, b, _ in p.name_spans(text)]
         if not spans:
             return text
-        for a, z in reversed(spans):
-            text = text[:a] + " " + text[z:]
+        text = _splice(text, spans)
         text = re.sub(r"(?:[\s_\-–]*[-_–][\s_\-–]*)+", " - ", text)
         text = re.sub(r"\s{2,}", " ", text).strip(" -_–.,")
         return text
@@ -550,33 +575,121 @@ def classe_of(rel):
     return rel.split("/", 1)[0] if "/" in rel else ""
 
 
-def redact_pdf(fitz, path, dst, p, label, report):
-    """Caviarde noms et données personnelles en conservant le format PDF."""
-    variants = sorted(p.names.items(), key=lambda kv: len(kv[0]), reverse=True)
+OCR_ZOOM = 3
+
+
+def ocr_words(img_path):
+    """Mots reconnus [{text, box, line}] par tesseract (local), ou None si OCR indisponible/en échec."""
+    if not find_tool("tesseract"):
+        return None
+    r = None
+    for lang in ("fra+eng", None):
+        cmd = ["tesseract", str(img_path), "stdout"] + (["-l", lang] if lang else []) + ["tsv"]
+        r = run(cmd)
+        if r is not None and r.returncode == 0:
+            break
+    else:
+        return None
+    words = []
+    for line in r.stdout.decode("utf-8", "replace").splitlines()[1:]:
+        cols = line.split("\t")
+        if len(cols) < 12 or cols[0] != "5" or not cols[11].strip():
+            continue
+        try:
+            box = tuple(int(cols[i]) for i in (6, 7, 8, 9))
+        except ValueError:
+            continue
+        words.append({"text": cols[11].strip(), "box": box, "line": tuple(cols[2:5])})
+    return words
+
+
+def ocr_text(words):
+    """Texte reconstitué des mots OCR et propriétaire (indice de mot, -1 = séparateur) de chaque caractère."""
+    text, owner, prev = [], [], None
+    for i, w in enumerate(words):
+        if prev is not None:
+            text.append("\n" if w["line"] != prev else " ")
+            owner.append(-1)
+        text.append(w["text"])
+        owner.extend([i] * len(w["text"]))
+        prev = w["line"]
+    return "".join(text), owner
+
+
+def ocr_matches(words, p):
+    """[(remplacement, [boîtes des mots])] pour les noms/coordonnées reconnus par OCR."""
+    text, owner = ocr_text(words)
+    out = []
+    for a, b, rep in find_spans(text, p):
+        idx = sorted({owner[k] for k in range(a, b) if owner[k] >= 0})
+        if idx:
+            out.append((rep, [words[i]["box"] for i in idx]))
+    return out
+
+
+def ocr_pdf_page(fitz, page, p=None):
+    """OCR d'une page : (mots, rectangles à caviarder) ou (None, None) si OCR indisponible."""
+    pix = page.get_pixmap(matrix=fitz.Matrix(OCR_ZOOM, OCR_ZOOM))
+    with tempfile.TemporaryDirectory() as td:
+        img = os.path.join(td, "page.png")
+        pix.save(img)
+        words = ocr_words(img)
+    if words is None:
+        return None, None
+    rects = []
+    if p is not None:
+        back = ~fitz.Matrix(OCR_ZOOM, OCR_ZOOM) * page.derotation_matrix
+        for rep, boxes in ocr_matches(words, p):
+            for k, (l, t, w, h) in enumerate(boxes):
+                rects.append((fitz.Rect(l, t, l + w, t + h) * back, rep if k == 0 else ""))
+    return words, rects
+
+
+def _search_groups(page, needle):
+    """[(rect, utilise_remplacement)] pour un texte ; mot par mot si le texte est coupé."""
+    needle = " ".join(needle.split())
+    rects = page.search_for(needle)
+    if rects:
+        return [(r, True) for r in rects]
+    out = []
+    for i, word in enumerate(needle.split()):
+        out += [(r, i == 0) for r in page.search_for(word)]
+    return out
+
+
+def redact_pdf(fitz, path, dst, p, issues):
+    """Caviarde noms et données personnelles en conservant le format PDF ; OCR des pages sans texte."""
     doc = fitz.open(str(path))
     try:
-        if not any(page.get_text().strip() for page in doc):
-            report.add("NON COPIÉ", "%s : aucun texte extrait (PDF scanné ?)" % label)
+        if doc.needs_pass:
+            add_issue(issues, "NON VÉRIFIÉ", "PDF protégé par mot de passe, contenu illisible")
             return None
-        for page in doc:
-            targets = [(name, rep) for name, rep in variants]
+        for number, page in enumerate(doc, 1):
             text = page.get_text()
-            for rx, rep in ((EMAIL_RE, None), (IBAN_RE, p.pseudo("IBAN", "")),
-                            (PHONE_FR_RE, p.pseudo("TEL", "")), (PHONE_INTL_RE, p.pseudo("TEL", ""))):
-                for m in rx.finditer(text):
-                    targets.append((m.group(0), rep or p.pseudo("EMAIL", m.group(0))))
-            claimed = []
-            for needle, rep in targets:
-                for rect in page.search_for(needle):
-                    if any(rect in big for big in claimed):
-                        continue
-                    claimed.append(rect)
-                    page.add_redact_annot(
-                        rect, text=rep, fill=(1, 1, 1),
-                        fontsize=max(6, min(11, rect.height * 0.8)),
-                    )
+            claimed, targets, pixels = [], [], fitz.PDF_REDACT_IMAGE_NONE
+            if text.strip():
+                for a, b, rep in find_spans(text, p):
+                    for rect, first in _search_groups(page, text[a:b]):
+                        targets.append((rect, rep if first else ""))
+            else:
+                words, rects = ocr_pdf_page(fitz, page, p)
+                if words is None:
+                    add_issue(issues, "NON VÉRIFIÉ",
+                              "page %d sans texte (scannée ?) : OCR indisponible ou en échec" % number)
+                else:
+                    targets, pixels = rects, fitz.PDF_REDACT_IMAGE_PIXELS
+                    add_issue(issues, "ATTENTION",
+                              "page %d lue par OCR : masquage best-effort, une faute de lecture peut laisser un nom" % number)
+            for rect, rep in targets:
+                if any(rect in big for big in claimed):
+                    continue
+                claimed.append(rect)
+                page.add_redact_annot(
+                    rect, text=rep, fill=(1, 1, 1),
+                    fontsize=max(6, min(11, rect.height * 0.8)),
+                )
             if claimed:
-                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+                page.apply_redactions(images=pixels)
         doc.set_metadata({})
         try:
             doc.del_xml_metadata()
@@ -586,32 +699,182 @@ def redact_pdf(fitz, path, dst, p, label, report):
         doc.save(str(dst), garbage=4, deflate=True)
     finally:
         doc.close()
-    clean_metadata(dst, True, report, label)
-    report.add("ATTENTION", "%s : PDF caviardé, vérifier le résultat (noms dans les images non détectés)" % label)
+    clean_metadata(dst, True, issues, verified=pdf_metadata_ok(fitz, dst))
+    add_issue(issues, "ATTENTION", "PDF caviardé : les noms dessinés dans des images ne sont pas détectés")
     return dst
 
 
-def handle_pdf(path, dst, p, label, report):
+def pdf_metadata_ok(fitz, path):
+    try:
+        doc = fitz.open(str(path))
+        try:
+            md = doc.metadata or {}
+            xmp = doc.get_xml_metadata() if hasattr(doc, "get_xml_metadata") else ""
+        finally:
+            doc.close()
+    except Exception:
+        return False
+    return not any(md.get(k) for k in ("author", "title", "subject", "keywords")) and not (xmp or "").strip()
+
+
+def handle_pdf(path, dst, p, issues):
     fitz = load_pymupdf()
     if fitz:
-        return redact_pdf(fitz, path, dst, p, label, report)
+        return redact_pdf(fitz, path, dst, p, issues)
     if find_tool("pdftotext"):
         r = run(["pdftotext", "-enc", "UTF-8", "-layout", str(path), "-"])
         text = r.stdout.decode("utf-8", "replace") if r is not None and r.returncode == 0 else ""
-        if not text.strip():
-            report.add("NON COPIÉ", "%s : aucun texte extrait (PDF scanné ?)" % label)
-            return None
-        out = dst.with_suffix(".txt")
-        out = unique_path(out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with open(str(out), "w", encoding="utf-8", newline="") as f:
-            f.write(scrub_text(text, p))
-        return out
+        if text.strip():
+            out = unique_path(dst.with_suffix(".txt"))
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with open(str(out), "w", encoding="utf-8", newline="") as f:
+                f.write(scrub_text(text, p))
+            return out
+        add_issue(issues, "NON VÉRIFIÉ", "aucun texte extrait (PDF scanné ?) : installer pymupdf et tesseract")
+    else:
+        add_issue(issues, "NON VÉRIFIÉ", "PDF copié sans anonymisation du contenu (ni pymupdf ni pdftotext)")
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(str(path), str(dst))
-    clean_metadata(dst, True, report, label)
-    report.add("ATTENTION", "%s : PDF copié, contenu non anonymisé (pdftotext absent)" % label)
+    clean_metadata(dst, True, issues)
     return dst
+
+
+_RECODABLE = {".png", ".jpg", ".jpeg"}
+
+
+def handle_image(path, dst, p, issues):
+    """Copie l'image, masque par OCR les noms reconnus (PyMuPDF requis), nettoie les métadonnées."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fitz = load_pymupdf()
+    out = None
+    if fitz:
+        try:
+            out = _mask_image(fitz, path, dst, p)
+        except Exception as e:
+            add_issue(issues, "NON VÉRIFIÉ", "masquage OCR impossible (%s)" % e.__class__.__name__)
+    if out is None:
+        out = dst
+        shutil.copyfile(str(path), str(out))
+    clean_metadata(out, False, issues)
+    add_issue(issues, "ATTENTION", "image : visages et écriture manuscrite non détectés par l'OCR")
+    return out
+
+
+def _mask_image(fitz, path, dst, p):
+    pix = fitz.Pixmap(str(path))
+    if pix.colorspace is None or pix.colorspace.n != 3:
+        pix = fitz.Pixmap(fitz.csRGB, pix)
+    if pix.alpha:
+        pix = fitz.Pixmap(pix, 0)
+    with tempfile.TemporaryDirectory() as td:
+        tmp = os.path.join(td, "img.png")
+        pix.save(tmp)
+        words = ocr_words(tmp)
+    if not words:
+        return None
+    matches = ocr_matches(words, p)
+    if not matches:
+        return None
+    for _, boxes in matches:
+        for l, t, w, h in boxes:
+            pix.set_rect(fitz.IRect(l - 2, t - 2, l + w + 2, t + h + 2), (255, 255, 255))
+    out = dst if dst.suffix.lower() in _RECODABLE else dst.with_suffix(".png")
+    try:
+        pix.save(str(out))
+    except Exception:
+        out = dst.with_suffix(".png")
+        pix.save(str(out))
+    return out
+
+
+_SENSITIVE_TAGS = re.compile(
+    r"(?im)^\[[^\]]*\]\s*(?:Artist|Author|Creator|Copyright|OwnerName|CameraOwnerName|By-?line|"
+    r"XPAuthor|XPComment|UserComment|SerialNumber|GPS\w*)\b"
+)
+
+
+def verify_output(dst, data, detector, issues):
+    """Contrôle final d'un fichier produit : chemin, contenu inspectable et métadonnées.
+
+    Ajoute des issues (jamais le texte détecté) : FUITE (info personnelle trouvée),
+    NON VÉRIFIÉ (contenu non contrôlable), WARN (mot ambigu).
+    """
+    def check(text, where):
+        for label, kind in detector.scan(text):
+            who = " (%s)" % label if label else ""
+            if kind == "AMBIGU":
+                add_issue(issues, "WARN", "%s : %s%s, à vérifier" % (where, leak_label(kind), who))
+            else:
+                add_issue(issues, "FUITE", "%s : %s détecté%s" % (where, leak_label(kind), who))
+
+    check("\n".join(dst.relative_to(data).parts), "chemin")
+    ext = dst.suffix.lower()
+    try:
+        if ext in TEXT_EXTS:
+            check(read_text(dst), "contenu")
+        elif ext in OFFICE_EXTS:
+            check(extract_office_text(dst), "contenu")
+        elif ext == PDF_EXT:
+            _verify_pdf(dst, check, issues)
+        elif ext in IMAGE_EXTS:
+            _verify_image(dst, check, issues)
+        else:
+            add_issue(issues, "NON VÉRIFIÉ", "type non vérifiable")
+    except Exception as e:
+        add_issue(issues, "NON VÉRIFIÉ", "vérification impossible (%s)" % e.__class__.__name__)
+
+
+def _verify_pdf(dst, check, issues):
+    fitz = load_pymupdf()
+    if fitz:
+        doc = fitz.open(str(dst))
+        try:
+            for number, page in enumerate(doc, 1):
+                text = page.get_text()
+                if not text.strip():
+                    words, _ = ocr_pdf_page(fitz, page)
+                    if words is None:
+                        add_issue(issues, "NON VÉRIFIÉ",
+                                  "page %d sans texte (scannée ?) : OCR indisponible ou en échec" % number)
+                        continue
+                    text = ocr_text(words)[0]
+                check(text, "contenu (page %d)" % number)
+            md = doc.metadata or {}
+            if any(md.get(k) for k in ("author", "title", "subject", "keywords")):
+                add_issue(issues, "FUITE", "métadonnées : champ auteur/titre/sujet/mots-clés non vide")
+            check("\n".join(str(v) for v in md.values() if v), "métadonnées")
+            xmp = doc.get_xml_metadata() if hasattr(doc, "get_xml_metadata") else ""
+            if (xmp or "").strip():
+                check(xmp, "métadonnées XMP")
+                add_issue(issues, "NON VÉRIFIÉ", "métadonnées XMP présentes")
+        finally:
+            doc.close()
+        return
+    r = run(["pdftotext", "-enc", "UTF-8", str(dst), "-"]) if find_tool("pdftotext") else None
+    text = r.stdout.decode("utf-8", "replace") if r is not None and r.returncode == 0 else ""
+    if text.strip():
+        check(text, "contenu")
+    else:
+        add_issue(issues, "NON VÉRIFIÉ", "contenu PDF non vérifiable (pymupdf/pdftotext/OCR indisponibles)")
+
+
+def _verify_image(dst, check, issues):
+    words = ocr_words(dst)
+    if words is None:
+        add_issue(issues, "NON VÉRIFIÉ", "texte de l'image non vérifiable : OCR (tesseract) indisponible ou en échec")
+    else:
+        check(ocr_text(words)[0], "contenu (OCR)")
+    r = run(["exiftool", "-a", "-s", "-G1", str(dst)]) if find_tool("exiftool") else None
+    if r is None or r.returncode != 0:
+        add_issue(issues, "NON VÉRIFIÉ", "métadonnées non vérifiables (exiftool absent ou en échec)")
+        return
+    out = "\n".join(
+        l for l in r.stdout.decode("utf-8", "replace").splitlines()
+        if not l.startswith(("[System]", "[ExifTool]"))
+    )
+    if _SENSITIVE_TAGS.search(out):
+        add_issue(issues, "FUITE", "métadonnées : auteur, copyright, numéro de série ou GPS présents")
+    check(out, "métadonnées")
 
 
 def write_csv(path, header, rows):
@@ -626,17 +889,19 @@ def write_report(root, report, n_students, n_files, n_copied):
         "RAPPORT D'ANONYMISATION",
         "Étudiants : %d - fichiers référencés trouvés : %d - sortis dans DATA : %d"
         % (n_students, n_files, n_copied),
+        "Les fichiers sont désignés par leur nom anonymisé ; aucun nom détecté n'est affiché.",
         "",
     ]
-    for level in ("INTROUVABLE", "NON COPIÉ", "PARTIEL", "ERREUR", "WARN", "ATTENTION"):
+    for level in ("INTROUVABLE", "FUITE", "NON VÉRIFIÉ", "INCLUS NON VÉRIFIÉ", "NON COPIÉ",
+                  "PARTIEL", "ERREUR", "WARN", "ATTENTION"):
         items = report.of(level)
         if items:
             lines.append("%s (%d)" % (level, len(items)))
             lines += ["  - " + m for m in items]
             lines.append("")
     lines += [
-        "RAPPEL : le texte présent dans les images et les PDF scannés n'est PAS anonymisé ;",
-        "relisez les fichiers avant de les soumettre à une IA.",
+        "RAPPEL : les noms dessinés dans des images, visages et écriture manuscrite ne sont pas détectés ;",
+        "l'OCR peut se tromper. Relisez les fichiers avant de les soumettre à une IA.",
         "Ce rapport et correspondance.csv sont CONFIDENTIELS : ne les partagez pas.",
     ]
     text = "\n".join(lines) + "\n"
