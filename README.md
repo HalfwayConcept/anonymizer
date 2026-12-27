@@ -51,6 +51,8 @@ Martin;Paul;GA;rapport.pdf
 
 Un même fichier peut figurer sur plusieurs lignes (travail de groupe). Les fichiers non référencés ne sont jamais copiés.
 
+Un dossier complet est fourni dans [`examples/Eval-Exemple`](examples/Eval-Exemple) (avec son `liste.csv`) : `python batch.py examples/Eval-Exemple`.
+
 ## Utilisation
 
 ```
