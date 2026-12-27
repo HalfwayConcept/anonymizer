@@ -12,7 +12,7 @@ Python 3.8 ou plus récent. Outils externes (nécessaires pour traiter PDF et im
 
 | Outil | Rôle | Windows (PowerShell) | Linux | macOS |
 |---|---|---|---|---|
-| `pdftotext` | extraire le texte des PDF | `scoop install poppler` | `sudo apt install poppler-utils` | `brew install poppler` |
+| `pdftotext` | extraire le texte des PDF | `winget install oschwartz10612.Poppler` (ou `scoop install poppler`, si [Scoop](https://scoop.sh) est installé) | `sudo apt install poppler-utils` | `brew install poppler` |
 | `exiftool` | effacer les métadonnées des images et PDF | `winget install OliverBetz.ExifTool` | `sudo apt install libimage-exiftool-perl` | `brew install exiftool` |
 | `qpdf` | réécrire les PDF pour supprimer les anciennes métadonnées | `winget install QPDF.QPDF` | `sudo apt install qpdf` | `brew install qpdf` |
 

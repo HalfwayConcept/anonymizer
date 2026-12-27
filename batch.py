@@ -25,7 +25,7 @@ SEP = ";"
 INSTALL = {
     "pdftotext": (
         "extraire le texte des PDF pour l'anonymiser",
-        "scoop install poppler",
+        "winget install oschwartz10612.Poppler  (ou, avec Scoop : scoop install poppler)",
         "sudo apt install poppler-utils",
         "brew install poppler",
     ),
