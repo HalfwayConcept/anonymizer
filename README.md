@@ -41,7 +41,8 @@ Séparateur détecté automatiquement (`,` `;` tabulation `|`). En-têtes insens
 |---|---|
 | `nom` | obligatoire |
 | `prenom` | obligatoire |
-| `groupe` | facultatif |
+| `groupe` | facultatif (vide = travail individuel) |
+| `classe` | facultatif : dossier source (ex. `5A`) où chercher le fichier ; un même `groupe` dans deux classes = deux groupes distincts |
 | `fichier` | obligatoire : nom ou chemin relatif à la racine (`5A/tp1.odt`) ; plusieurs fichiers séparés par `\|` |
 
 ```

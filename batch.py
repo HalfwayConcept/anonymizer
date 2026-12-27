@@ -344,15 +344,15 @@ def process(root, args, report):
         grp = None
         gval = cell(row, "groupe")
         if gval:
-            gkey = gval.casefold()
+            gkey = (gval.casefold(), cell(row, "classe").casefold())
             if gkey not in groups:
                 groups[gkey] = len(groups) + 1
             grp = groups[gkey]
         refs = [r.strip() for r in cell(row, "fichier").split("|") if r.strip()]
-        entries.append((row, students[key]["n"], grp, refs))
+        entries.append((row, students[key]["n"], grp, refs, cell(row, "classe")))
 
     members = {}  # groupe -> numéros d'étudiants
-    for _, n, g, _ in entries:
+    for _, n, g, _, _ in entries:
         if g and n not in members.setdefault(g, []):
             members[g].append(n)
 
@@ -360,9 +360,15 @@ def process(root, args, report):
     plan = {}  # chemin -> {"etus": set, "grps": [..], "refs": [..]}
     order = []
     ref_path = {}  # (ligne, ref) -> chemin
-    for idx, (row, n, g, refs) in enumerate(entries):
+    for idx, (row, n, g, refs, classe) in enumerate(entries):
+        srcs = sources
+        if classe:
+            srcs = [s for s in sources if s.name.casefold() == classe.casefold()]
+            if not srcs:
+                report.add("WARN", "Classe '%s' (etu%d) : dossier introuvable, recherche dans tous" % (classe, n))
+                srcs = sources
         for ref in refs:
-            path = find_file(ref, root, sources, report)
+            path = find_file(ref, root, srcs, report)
             if path is None:
                 report.add("INTROUVABLE", "%s (étudiant etu%d)" % (ref, n))
                 continue
@@ -462,7 +468,7 @@ def process(root, args, report):
     corr_rows = []
     liste = []
     seen = set()
-    for idx, (row, n, g, refs) in enumerate(entries):
+    for idx, (row, n, g, refs, _) in enumerate(entries):
         files = []
         for ref in refs:
             path = ref_path.get((idx, ref))
